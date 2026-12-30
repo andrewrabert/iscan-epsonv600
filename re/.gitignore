@@ -1,0 +1,5 @@
+# Cargo build artifacts
+target/
+
+# Proprietary Seiko Epson binary blobs extracted from hardware/packages
+blobs/

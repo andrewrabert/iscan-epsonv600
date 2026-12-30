@@ -1,0 +1,16 @@
+[package]
+name = "v600-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated differential test harness comparing libesintA1.so.2.0.1 against a clean-room Rust rewrite using a virtual GT-X820 (esfwA1.bin) USB scanner"
+
+[lib]
+name = "v600_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "v600-harness"
+path = "src/main.rs"
+
+[dependencies]
+# Intentionally zero external dependencies so the harness builds offline in <1s.
