@@ -129,3 +129,29 @@ Audit every remaining symbol, data table, C export, and `0x1B`/`0x1E` opcode in 
 - `ESINT_NO_SLEEP=1 ./re/harness/target/release/v600-harness fuzz --max-diff 0 --count 300 --seed 0xABCDEF01 ./re/esint-v600/target/release/libesint_v600.so`: **300/300 PASS** (`1,300/1,300` total across 5 seeds).
 - `cargo test --release` in `re/harness/`: **3/3 PASS**; `cargo check --all-targets` in both crates: **0 warnings**.
 - Deployed final build (`ceef26d8df517e4cc6b3fee6360ab855`) to `epson-v600:/usr/lib/iscan/libesintA1.so.2.0.1` and verified live hardware sanity scans (`400 dpi` RGB8 `1.2M` in `8.57s`, `1600 dpi` RGB16 `37M` in `45.44s`; `/usr/lib/iscan/libesintA1_orig.so.2.0.1` untouched).
+
+---
+
+## 2026-12-30 — Standalone Single-Binary Rust CLI (`v600`) with Embedded Firmware & Zero SANE/libusb Dependencies
+
+### Goal
+Build a self-contained single-binary Rust CLI (`v600`) that embeds `esfwA1.bin`, reuses the verified `esint-v600` driver directly without SANE/`epkowa`/`libusb`, and exposes all hardware capabilities of the Epson Perfection V600 Photo (`GT-X820`, USB `04b8:013a`).
+
+### What Was Built
+1. **Direct Rust Driver API & Complete Wire Ops (`re/esint-v600/src/{driver.rs,usb.rs,lib.rs}`)**
+   - Added in-memory firmware upload (`ensure_firmware_loaded_bytes`, `upload_firmware_bytes`) plus `1B 20..24` 8/16/32-bit register I/O, `1E 04`/`1E 46` auto-cal helpers, and `1E 76` extended version helper while keeping `libesint_v600.so` ABI and behavior unchanged.
+   - Implemented `V600Driver` & streaming `ScanSession` bypassing ESC/I byte-framing: full hardware validation across normal and high-speed (`scan_speed_mode = 1`, group `3..5`) DPI tables (unlocking `533 dpi` FBF `ccd_mode_idx = 4` and `960/4000/5600/8000 dpi` TPU Y), `--fast` (`1E 68`/`1E 48`) validation, warm-up polling (`1B 03` bit `0x01`), manual AFE/PWM/shutter overrides (`ManualExposure` + `--skip-cal`), and clean `1E 18` cancel on drop.
+
+2. **Single-Binary CLI (`re/v600-cli/`)**
+   - `src/usbfs.rs`: Pure-Rust Linux `usbdevfs` (`/dev/bus/usb` + `/sys/bus/usb/devices`) bulk transport with descriptor endpoint parsing, `USBDEVFS_DISCONNECT_CLAIM`, 16 KiB-aligned `USBDEVFS_BULK`, `USBDEVFS_CLEAR_HALT`, and `USBDEVFS_RESET` (zero `libusb` / SANE runtime dependency; `ldd` links only `libc`, `libm`, `libgcc_s`).
+   - `src/image.rs`: Constant-memory streaming line-by-line encoders for Classic/BigTIFF (auto > 3.5 GiB, DPI tags), PNG (1/8/16-bit with `pHYs` DPI), PNM (`P4`/`P5`/`P6`), and RAW, supporting file output and stdout (`-`).
+   - `src/main.rs`: Embeds `re/blobs/esfwA1.bin` via `include_bytes!` (`2.0 MB` stripped release binary) with Ctrl-C safe `1E 18` cancellation and full subcommand suite: `list`, `info`, `capabilities`, `scan`, `lamp`, `carriage`, `button`, `reset`, `firmware`, and `diag` (`presets`, `eeprom`, `telemetry`, `param-block`, `service-d4`, `service-d6`, `shading-strip`, `sram-read/write`, `reg-read/write`, `eeprom-write`, `service-de/ce`, `rtc`, `raw`).
+
+### Verification Results
+- `cargo test --manifest-path re/v600-cli/Cargo.toml`: **3/3 PASS** (cold-boot embedded firmware upload, TIFF/PNG/PNM/RAW 1/8/16-bit encoding, `533 dpi` FBF, `960 dpi` TPU Y, manual AFE/PWM + `--skip-cal`, `--fast` validation, and `1E 53`/`1E D4`/`1E D6` against `VirtualV600`).
+- `ESINT_NO_SLEEP=1 ./re/harness/target/release/v600-harness diff-so --max-diff 0 ./re/esint-v600/target/release/libesint_v600.so full`: **141/141 PASS** (0 regressions).
+- `cargo check --all-targets` across `re/esint-v600`, `re/harness`, and `re/v600-cli`: **0 warnings**.
+- **Live physical V600 hardware (`epson-v600`, `04b8:013a`, zero SANE)**:
+  - Verified `list`, `firmware status`, `info`, `carriage pos`, `carriage home`, `button`, `lamp off`, and `diag` (`presets`, `eeprom`, `telemetry`, `param-block`, `raw`).
+  - Verified live scans across `400 dpi` RGB8 PNG (`4.45s`), `533×400 dpi` high-speed `ccd_mode_idx = 4` PNG (`9.02s`), `400 dpi` locked manual AFE/PWM `--skip-cal` PNG (`7.35s`), `600 dpi` Gray8 TIFF (`8.96s`), `600 dpi` 1-bit Lineart PBM (`5.26s`), `1600 dpi` RGB16 TIFF (`24.37s`), and `1600 dpi` `--high-speed` RGB8 TIFF (`24.32s`).
+  - Caught and removed unused `1E 76` from `info()` after real hardware returned USB `EOVERFLOW` on a 46-byte read, and added physical-unit (`mm`/`in`) 8-pixel width alignment for 1-bit lineart scans.

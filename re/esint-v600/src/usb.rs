@@ -194,8 +194,8 @@ impl V600Usb {
     }
 
     /// Check boot status via `1B 03`; if firmware is not running (`(s0 & 0x10) == 0`),
-    /// load `esfwA1.bin`, recompute the 8-bit wrapping sum, upload via `1B 06`,
-    /// and start execution via `1B 16 0x80`.
+    /// load `esfwA1.bin` from `ISCAN_FW_DIR` (or `/usr/share/iscan`), recompute the 8-bit
+    /// wrapping sum, upload via `1B 06`, and start execution via `1B 16 0x80`.
     pub fn ensure_firmware_loaded(&mut self) -> Result<(), String> {
         let st = self.cmd_status()?;
         if (st[0] & 0x10) != 0 {
@@ -205,10 +205,28 @@ impl V600Usb {
         let fw_path = resolve_firmware_path()?;
         let file_bytes = fs::read(&fw_path)
             .map_err(|e| format!("failed to read firmware {}: {}", fw_path.display(), e))?;
+        self.upload_firmware_bytes(&file_bytes)
+    }
+
+    /// Check boot status via `1B 03`; if firmware is not running (`(s0 & 0x10) == 0`),
+    /// upload the provided `esfwA1.bin` image bytes and start MCU execution.
+    /// Returns `Ok(true)` if firmware was uploaded, or `Ok(false)` if it was already running.
+    pub fn ensure_firmware_loaded_bytes(&mut self, file_bytes: &[u8]) -> Result<bool, String> {
+        let st = self.cmd_status()?;
+        if (st[0] & 0x10) != 0 {
+            return Ok(false);
+        }
+        self.upload_firmware_bytes(file_bytes)?;
+        Ok(true)
+    }
+
+    /// Unconditionally upload an `esfwA1.bin` image (256-byte `EDLA` header + 64 KiB S1C33
+    /// SRAM payload + 1-byte trailer overwritten with 8-bit wrapping sum) via `1B 06` and
+    /// start execution via `1B 16 0x80`.
+    pub fn upload_firmware_bytes(&mut self, file_bytes: &[u8]) -> Result<(), String> {
         if file_bytes.len() <= 0x100 {
             return Err(format!(
-                "firmware file {} too small ({} bytes)",
-                fw_path.display(),
+                "firmware image too small ({} bytes; expected > 256)",
                 file_bytes.len()
             ));
         }
@@ -247,6 +265,7 @@ impl V600Usb {
                 st2
             ));
         }
+        self.invalidate_caches();
         Ok(())
     }
 
@@ -256,6 +275,62 @@ impl V600Usb {
         let mut resp = [0u8; 28];
         self.read_exact(&mut resp)?;
         Ok(resp)
+    }
+
+    /// `1B 20`: Write 8-bit value to 24-bit scanner address space.
+    pub fn cmd_write_reg8(&mut self, addr: u32, val: u8) -> Result<(), String> {
+        self.send_1b(0x20, true)?;
+        let a = addr.to_le_bytes();
+        self.write_all(&[a[0], a[1], a[2], val])?;
+        let st = self.read_u8()?;
+        if st == 0x15 {
+            return Err(format!("1B 20 addr=0x{:06X} returned NAK", addr));
+        }
+        Ok(())
+    }
+
+    /// `1B 21`: Write 16-bit LE value to 24-bit scanner address space.
+    pub fn cmd_write_reg16(&mut self, addr: u32, val: u16) -> Result<(), String> {
+        self.send_1b(0x21, true)?;
+        let a = addr.to_le_bytes();
+        let v = val.to_le_bytes();
+        self.write_all(&[a[0], a[1], a[2], v[0], v[1]])?;
+        let st = self.read_u8()?;
+        if st == 0x15 {
+            return Err(format!("1B 21 addr=0x{:06X} returned NAK", addr));
+        }
+        Ok(())
+    }
+
+    /// `1B 22`: Write 32-bit LE value to 24-bit scanner address space.
+    pub fn cmd_write_reg32(&mut self, addr: u32, val: u32) -> Result<(), String> {
+        self.send_1b(0x22, true)?;
+        let a = addr.to_le_bytes();
+        let v = val.to_le_bytes();
+        self.write_all(&[a[0], a[1], a[2], v[0], v[1], v[2], v[3]])?;
+        let st = self.read_u8()?;
+        if st == 0x15 {
+            return Err(format!("1B 22 addr=0x{:06X} returned NAK", addr));
+        }
+        Ok(())
+    }
+
+    /// `1B 23`: Read 8-bit value from 24-bit scanner address space.
+    pub fn cmd_read_reg8(&mut self, addr: u32) -> Result<u8, String> {
+        self.send_1b(0x23, true)?;
+        let a = addr.to_le_bytes();
+        self.write_all(&[a[0], a[1], a[2]])?;
+        self.read_u8()
+    }
+
+    /// `1B 24`: Read 16-bit LE value from 24-bit scanner address space.
+    pub fn cmd_read_reg16(&mut self, addr: u32) -> Result<u16, String> {
+        self.send_1b(0x24, true)?;
+        let a = addr.to_le_bytes();
+        self.write_all(&[a[0], a[1], a[2]])?;
+        let mut resp = [0u8; 2];
+        self.read_exact(&mut resp)?;
+        Ok(u16::from_le_bytes(resp))
     }
 
     /// `1B 25`: Read 32-bit LE value from 24-bit scanner address space.
@@ -306,6 +381,12 @@ impl V600Usb {
         self.write_all(&pkt)?;
         let _ = self.read_u8()?;
         Ok(())
+    }
+
+    /// `1E 04`: Poll firmware auto-cal / motor status (`0`=done, `1`=retry, `2`=busy, `3`=error).
+    pub fn cmd_autocal_poll(&mut self) -> Result<u8, String> {
+        self.send_1e(0x04, false)?;
+        self.read_u8()
     }
 
     /// `1E 05`: Execute configured slew move.
@@ -494,6 +575,20 @@ impl V600Usb {
         Ok(())
     }
 
+    /// `1E 46`: Trigger firmware-side auto-calibration (`12B` payload; poll with `1E 04`).
+    pub fn cmd_autocal_trigger(&mut self, mode: u8, ccd_period_us: u32) -> Result<(), String> {
+        self.send_1e(0x46, true)?;
+        let p = ccd_period_us.to_le_bytes();
+        let mut pkt = [0u8; 12];
+        pkt[0] = mode;
+        pkt[2] = p[0];
+        pkt[3] = p[1];
+        pkt[4] = p[2];
+        self.write_all(&pkt)?;
+        let _ = self.read_u8()?;
+        Ok(())
+    }
+
     /// `1E 47`: Trigger image/calibration scan (call `wait_ready()` first).
     pub fn cmd_start_scan(&mut self) -> Result<(), String> {
         self.wait_ready()?;
@@ -548,6 +643,14 @@ impl V600Usb {
         }
         let _ = self.read_u8()?;
         Ok(())
+    }
+
+    /// `1E 76`: Read 46-byte extended firmware version info.
+    pub fn cmd_ext_version(&mut self) -> Result<[u8; 46], String> {
+        self.send_1e(0x76, false)?;
+        let mut resp = [0u8; 46];
+        self.read_exact(&mut resp)?;
+        Ok(resp)
     }
 
     /// `1E 77`: Trigger lamp warm-up.

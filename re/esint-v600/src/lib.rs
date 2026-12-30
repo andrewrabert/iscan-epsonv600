@@ -3,6 +3,7 @@
 
 pub mod c_api;
 pub mod calibrate;
+pub mod driver;
 pub mod esci;
 pub mod pipeline;
 pub mod service;
